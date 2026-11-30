@@ -1,4 +1,5 @@
 import json
+import hashlib
 import hmac
 import mimetypes
 import os
@@ -7,6 +8,8 @@ import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from http.cookies import CookieError, SimpleCookie
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,8 +23,10 @@ DATABASE = Path(os.environ.get("LUMASTORE_DB_PATH", ROOT / "data" / "lumastore.s
 HOST = os.environ.get("LUMASTORE_HOST", "0.0.0.0" if os.environ.get("RENDER") else "127.0.0.1")
 PORT = int(os.environ.get("PORT", os.environ.get("LUMASTORE_PORT", "8000")))
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
-ADMIN_SESSION_SECRET = os.environ.get("ADMIN_SESSION_SECRET", "")
 SESSION_TTL = 8 * 60 * 60
+CUSTOMER_SESSION_TTL = 30 * 24 * 60 * 60
+CART_TTL = 30 * 24 * 60 * 60
+PASSWORD_HASH_ITERATIONS = 310_000
 LOGIN_WINDOW = 15 * 60
 MAX_LOGIN_ATTEMPTS = 5
 LOGIN_ATTEMPTS = {}
@@ -76,16 +81,25 @@ class ApiError(Exception):
         self.status = status
 
 
+@contextmanager
 def connect_database():
     if DATABASE_URL:
         if psycopg is None:
             raise RuntimeError("PostgreSQL requires the psycopg package.")
-        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
-    DATABASE.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DATABASE, timeout=10)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+        connection = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    else:
+        DATABASE.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(DATABASE, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def execute(db, statement, params=()):
@@ -126,7 +140,8 @@ def initialize_database():
                 email TEXT NOT NULL,
                 order_date TEXT NOT NULL,
                 total REAL NOT NULL CHECK (total >= 0),
-                status TEXT NOT NULL CHECK (status IN ('Processing', 'Shipped', 'Delivered'))
+                status TEXT NOT NULL CHECK (status IN ('Processing', 'Shipped', 'Delivered')),
+                payment_status TEXT NOT NULL DEFAULT 'unpaid'
             )
             """,
             """
@@ -139,6 +154,42 @@ def initialize_database():
                 unit_price REAL NOT NULL CHECK (unit_price >= 0)
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS admin_credentials (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                password_hash TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS admin_sessions (
+                token_hash TEXT PRIMARY KEY,
+                expires_at BIGINT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS customers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS customer_sessions (
+                token_hash TEXT PRIMARY KEY,
+                customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+                expires_at BIGINT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS cart_items (
+                token_hash TEXT NOT NULL,
+                product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+                quantity INTEGER NOT NULL CHECK (quantity > 0 AND quantity <= 99),
+                PRIMARY KEY (token_hash, product_id)
+            )
+            """,
         ]
         if DATABASE_URL:
             schema = [
@@ -147,6 +198,19 @@ def initialize_database():
             ]
         for statement in schema:
             execute(db, statement)
+        if DATABASE_URL:
+            has_payment_status = execute(
+                db,
+                """SELECT 1 FROM information_schema.columns
+                   WHERE table_name='orders' AND column_name='payment_status'""",
+            ).fetchone()
+        else:
+            has_payment_status = any(
+                column["name"] == "payment_status"
+                for column in execute(db, "PRAGMA table_info(orders)").fetchall()
+            )
+        if not has_payment_status:
+            execute(db, "ALTER TABLE orders ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'unpaid'")
         if execute(db, "SELECT COUNT(*) AS count FROM products").fetchone()["count"] == 0:
             execute_many(
                 db,
@@ -168,6 +232,41 @@ def initialize_database():
                    VALUES (?, ?, '', ?, ?, ?)""",
                 ORDERS,
             )
+        if execute(db, "SELECT COUNT(*) AS count FROM admin_credentials").fetchone()["count"] == 0:
+            if len(ADMIN_PASSWORD) < 12:
+                raise RuntimeError(
+                    "Set ADMIN_PASSWORD to a password of at least 12 characters before first startup."
+                )
+            execute(
+                db,
+                "INSERT INTO admin_credentials (id, password_hash) VALUES (1, ?)",
+                (hash_password(ADMIN_PASSWORD),),
+            )
+
+
+def hash_password(password):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, PASSWORD_HASH_ITERATIONS
+    )
+    return f"pbkdf2_sha256${PASSWORD_HASH_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password, encoded):
+    try:
+        algorithm, iterations_text, salt_hex, digest_hex = encoded.split("$")
+        iterations = int(iterations_text)
+        if algorithm != "pbkdf2_sha256" or not 100_000 <= iterations <= 2_000_000:
+            return False
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(digest_hex)
+    except (AttributeError, ValueError):
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(actual, expected)
+
+
+DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
 
 
 def product_json(row):
@@ -183,33 +282,59 @@ def order_json(row):
     return order
 
 
-def session_signature(expiration):
-    return hmac.new(
-        ADMIN_SESSION_SECRET.encode("utf-8"),
-        str(expiration).encode("ascii"),
-        "sha256",
-    ).hexdigest()
+def token_digest(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest()
 
 
-def is_valid_admin_session(handler):
-    if not ADMIN_SESSION_SECRET:
-        return False
+def cookie_value(handler, name):
     cookie = SimpleCookie()
     try:
         cookie.load(handler.headers.get("Cookie", ""))
     except CookieError:
+        return None
+    morsel = cookie.get(name)
+    value = morsel.value if morsel else None
+    if name in {"luma_admin", "luma_cart", "luma_user"} and value and not re.fullmatch(
+        r"[A-Za-z0-9_-]{20,128}", value
+    ):
+        return None
+    return value
+
+
+def is_valid_admin_session(handler):
+    token = cookie_value(handler, "luma_admin")
+    if not token:
         return False
-    session = cookie.get("luma_admin")
-    if not session:
-        return False
-    try:
-        expiration_text, signature = session.value.split(".", 1)
-        expiration = int(expiration_text)
-    except (ValueError, TypeError):
-        return False
-    if expiration < time.time():
-        return False
-    return hmac.compare_digest(signature, session_signature(expiration))
+    with connect_database() as db:
+        row = execute(
+            db, "SELECT expires_at FROM admin_sessions WHERE token_hash=?", (token_digest(token),)
+        ).fetchone()
+    return row is not None and row["expires_at"] > time.time()
+
+
+def customer_profile(db, handler):
+    token = cookie_value(handler, "luma_user")
+    if not token:
+        return None
+    row = execute(
+        db,
+        """SELECT c.id, c.name, c.email FROM customer_sessions s
+           JOIN customers c ON c.id=s.customer_id
+           WHERE s.token_hash=? AND s.expires_at>?""",
+        (token_digest(token), int(time.time())),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def customer_cookie(token, handler, max_age):
+    cookie = f"luma_user={token}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax"
+    if secure_cookie(handler):
+        cookie += "; Secure"
+    return cookie
+
+
+def secure_cookie(handler):
+    return handler.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip() == "https"
 
 
 def client_address(handler):
@@ -249,15 +374,17 @@ def validate_product(payload):
     category = payload.get("category")
     description = payload.get("description")
     try:
-        price = float(payload.get("price"))
-        stock = int(payload.get("stock"))
-    except (TypeError, ValueError):
+        price = Decimal(str(payload.get("price")))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ApiError("Price and stock must be valid numbers.")
+    stock = payload.get("stock")
+    if isinstance(stock, bool) or not isinstance(stock, int):
         raise ApiError("Price and stock must be valid numbers.")
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 40:
         raise ApiError("Product name must be between 1 and 40 characters.")
     if category not in CATEGORIES:
         raise ApiError("Choose a valid product category.")
-    if price <= 0 or price > 1000000:
+    if not price.is_finite() or price <= 0 or price > 1000000:
         raise ApiError("Price must be greater than zero.")
     if stock < 0 or stock > 1000000:
         raise ApiError("Stock must be zero or greater.")
@@ -266,24 +393,29 @@ def validate_product(payload):
     return {
         "name": name.strip(),
         "category": category,
-        "price": round(price, 2),
+        "price": float(price.quantize(Decimal("0.01"))),
         "stock": stock,
         "description": description.strip(),
     }
 
 
-def state_json(db, include_orders):
+def state_json(db, include_orders, customer):
     products = [product_json(row) for row in execute(db, "SELECT * FROM products ORDER BY id")]
     orders = []
     if include_orders:
         orders = [
             order_json(row) for row in execute(
                 db,
-                """SELECT id, order_number, customer, order_date, total, status FROM orders
+                """SELECT id, order_number, customer, order_date, total, status, payment_status FROM orders
                    ORDER BY order_date DESC, CAST(SUBSTR(order_number, 4) AS INTEGER) DESC"""
             )
         ]
-    return {"products": products, "orders": orders, "authenticated": include_orders}
+    return {
+        "products": products,
+        "orders": orders,
+        "authenticated": include_orders,
+        "customer": customer,
+    }
 
 
 class DemoHandler(BaseHTTPRequestHandler):
@@ -310,19 +442,29 @@ class DemoHandler(BaseHTTPRequestHandler):
 
     def login(self):
         check_login_rate_limit(self)
-        if len(ADMIN_PASSWORD) < 12 or len(ADMIN_SESSION_SECRET) < 32:
-            raise ApiError("Admin sign-in requires a 12-character password and a 32-character session secret.", 503)
         payload = self.read_json()
         password = payload.get("password") if isinstance(payload, dict) else None
-        if not isinstance(password, str) or not hmac.compare_digest(password, ADMIN_PASSWORD):
+        with connect_database() as db:
+            row = execute(
+                db, "SELECT password_hash FROM admin_credentials WHERE id=1"
+            ).fetchone()
+        if not isinstance(password, str) or row is None or not verify_password(
+            password, row["password_hash"]
+        ):
             record_login_failure(self)
             raise ApiError("The admin password is incorrect.", 401)
         clear_login_failures(self)
         expiration = int(time.time()) + SESSION_TTL
-        value = f"{expiration}.{session_signature(expiration)}"
-        secure = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip() == "https"
-        cookie = f"luma_admin={value}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Strict"
-        if secure:
+        token = secrets.token_urlsafe(32)
+        with connect_database() as db:
+            execute(db, "DELETE FROM admin_sessions WHERE expires_at<=?", (int(time.time()),))
+            execute(
+                db,
+                "INSERT INTO admin_sessions (token_hash, expires_at) VALUES (?, ?)",
+                (token_digest(token), expiration),
+            )
+        cookie = f"luma_admin={token}; Path=/; Max-Age={SESSION_TTL}; HttpOnly; SameSite=Strict"
+        if secure_cookie(self):
             cookie += "; Secure"
         self.send_json(
             {"authenticated": True},
@@ -330,13 +472,104 @@ class DemoHandler(BaseHTTPRequestHandler):
         )
 
     def logout(self):
-        secure = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip() == "https"
+        token = cookie_value(self, "luma_admin")
+        if token:
+            with connect_database() as db:
+                execute(db, "DELETE FROM admin_sessions WHERE token_hash=?", (token_digest(token),))
         cookie = "luma_admin=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"
-        if secure:
+        if secure_cookie(self):
             cookie += "; Secure"
         self.send_json(
             {"authenticated": False},
             extra_headers=(("Set-Cookie", cookie),),
+        )
+
+    def register_customer(self, payload):
+        if not isinstance(payload, dict):
+            raise ApiError("Expected an account object.")
+        name = payload.get("name")
+        email = payload.get("email")
+        password = payload.get("password")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
+            raise ApiError("Name must be between 1 and 80 characters.")
+        if (
+            not isinstance(email, str)
+            or len(email.strip()) > 254
+            or not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,253}", email.strip())
+        ):
+            raise ApiError("Enter a valid email address.")
+        if not isinstance(password, str) or len(password) < 12 or len(password) > 256:
+            raise ApiError("Password must be between 12 and 256 characters.")
+        normalized_email = email.strip().lower()
+        token = secrets.token_urlsafe(32)
+        expires_at = int(time.time()) + CUSTOMER_SESSION_TTL
+        with connect_database() as db:
+            row = execute(
+                db,
+                """INSERT INTO customers (name, email, password_hash, created_at)
+                   VALUES (?, ?, ?, ?) ON CONFLICT(email) DO NOTHING RETURNING id, name, email""",
+                (name.strip(), normalized_email, hash_password(password), date.today().isoformat()),
+            ).fetchone()
+            if row is None:
+                raise ApiError("An account with that email already exists. Sign in instead.", 409)
+            execute(db, "DELETE FROM customer_sessions WHERE expires_at<=?", (int(time.time()),))
+            execute(
+                db,
+                """INSERT INTO customer_sessions (token_hash, customer_id, expires_at)
+                   VALUES (?, ?, ?)""",
+                (token_digest(token), row["id"], expires_at),
+            )
+            customer = dict(row)
+        self.send_json(
+            {"customer": customer},
+            201,
+            extra_headers=(("Set-Cookie", customer_cookie(token, self, CUSTOMER_SESSION_TTL)),),
+        )
+
+    def login_customer(self, payload):
+        email = payload.get("email") if isinstance(payload, dict) else None
+        password = payload.get("password") if isinstance(payload, dict) else None
+        if not isinstance(email, str) or not isinstance(password, str):
+            raise ApiError("Enter your email and password.")
+        with connect_database() as db:
+            row = execute(
+                db,
+                "SELECT id, name, email, password_hash FROM customers WHERE email=?",
+                (email.strip().lower(),),
+            ).fetchone()
+        encoded_hash = row["password_hash"] if row else DUMMY_PASSWORD_HASH
+        password_matches = verify_password(password, encoded_hash)
+        if row is None or not password_matches:
+            record_login_failure(self)
+            raise ApiError("The email or password is incorrect.", 401)
+        clear_login_failures(self)
+        token = secrets.token_urlsafe(32)
+        expires_at = int(time.time()) + CUSTOMER_SESSION_TTL
+        with connect_database() as db:
+            execute(db, "DELETE FROM customer_sessions WHERE expires_at<=?", (int(time.time()),))
+            execute(
+                db,
+                """INSERT INTO customer_sessions (token_hash, customer_id, expires_at)
+                   VALUES (?, ?, ?)""",
+                (token_digest(token), row["id"], expires_at),
+            )
+        self.send_json(
+            {"customer": {"id": row["id"], "name": row["name"], "email": row["email"]}},
+            extra_headers=(("Set-Cookie", customer_cookie(token, self, CUSTOMER_SESSION_TTL)),),
+        )
+
+    def logout_customer(self):
+        token = cookie_value(self, "luma_user")
+        if token:
+            with connect_database() as db:
+                execute(
+                    db,
+                    "DELETE FROM customer_sessions WHERE token_hash=?",
+                    (token_digest(token),),
+                )
+        self.send_json(
+            {"customer": None},
+            extra_headers=(("Set-Cookie", customer_cookie("", self, 0)),),
         )
 
     def read_json(self):
@@ -362,11 +595,21 @@ class DemoHandler(BaseHTTPRequestHandler):
             self.send_json({"status": "ok"})
             return
         if path == "/api/auth/status":
-            self.send_json({"authenticated": self.is_admin()})
+            with connect_database() as db:
+                self.send_json(
+                    {"authenticated": self.is_admin(), "customer": customer_profile(db, self)}
+                )
+            return
+        if path == "/api/cart":
+            with connect_database() as db:
+                self.send_json(self.cart_json(db))
             return
         if path == "/api/state":
+            admin_authenticated = self.is_admin()
             with connect_database() as db:
-                self.send_json(state_json(db, self.is_admin()))
+                self.send_json(
+                    state_json(db, admin_authenticated, customer_profile(db, self))
+                )
             return
         if path.startswith("/api/"):
             self.send_json({"error": "API route not found."}, 404)
@@ -399,6 +642,16 @@ class DemoHandler(BaseHTTPRequestHandler):
             if path == "/api/auth/logout":
                 self.logout()
                 return
+            if path == "/api/customer/register":
+                self.register_customer(self.read_json())
+                return
+            if path == "/api/customer/login":
+                check_login_rate_limit(self)
+                self.login_customer(self.read_json())
+                return
+            if path == "/api/customer/logout":
+                self.logout_customer()
+                return
             payload = self.read_json()
             if path == "/api/products":
                 self.require_admin()
@@ -417,6 +670,16 @@ class DemoHandler(BaseHTTPRequestHandler):
             self.send_json({"error": "The database could not complete this request."}, 500)
 
     def do_PUT(self):
+        if urlsplit(self.path).path == "/api/cart":
+            try:
+                self.check_same_origin()
+                payload = self.read_json()
+                self.update_cart(payload)
+            except ApiError as error:
+                self.send_json({"error": str(error)}, error.status)
+            except DATABASE_ERROR:
+                self.send_json({"error": "The database could not complete this request."}, 500)
+            return
         match = re.fullmatch(r"/api/(products|orders)/(\d+)", urlsplit(self.path).path)
         if not match:
             self.send_json({"error": "API route not found."}, 404)
@@ -514,10 +777,11 @@ class DemoHandler(BaseHTTPRequestHandler):
         for item in items:
             if not isinstance(item, dict):
                 raise ApiError("Each order item must include a product and quantity.")
-            try:
-                product_id = int(item.get("productId"))
-                quantity = int(item.get("quantity"))
-            except (TypeError, ValueError):
+            product_id, quantity = item.get("productId"), item.get("quantity")
+            if (
+                isinstance(product_id, bool) or not isinstance(product_id, int)
+                or isinstance(quantity, bool) or not isinstance(quantity, int)
+            ):
                 raise ApiError("Order item IDs and quantities must be valid numbers.")
             if product_id < 1 or quantity < 1 or quantity > 99:
                 raise ApiError("Order quantities must be between 1 and 99.")
@@ -531,7 +795,7 @@ class DemoHandler(BaseHTTPRequestHandler):
             else:
                 execute(db, "BEGIN IMMEDIATE")
             lines = []
-            total = 0
+            total = Decimal("0.00")
             for product_id, quantity in normalized.items():
                 lock_clause = " FOR UPDATE" if DATABASE_URL else ""
                 row = execute(
@@ -544,7 +808,7 @@ class DemoHandler(BaseHTTPRequestHandler):
                 if quantity > row["stock"]:
                     raise ApiError(f"Only {row['stock']} of {row['name']} remain in stock.")
                 lines.append((row, quantity))
-                total += row["price"] * quantity
+                total += Decimal(str(row["price"])) * quantity
             if DATABASE_URL:
                 previous = execute(
                     db,
@@ -563,7 +827,12 @@ class DemoHandler(BaseHTTPRequestHandler):
                 db,
                 """INSERT INTO orders (order_number, customer, email, order_date, total, status)
                    VALUES (?, ?, '', ?, ?, 'Processing') RETURNING id""",
-                (order_number, f"{first} {last}", date.today().isoformat(), round(total, 2)),
+                (
+                    order_number,
+                    f"{first} {last}",
+                    date.today().isoformat(),
+                    float(total.quantize(Decimal("0.01"))),
+                ),
             ).fetchone()["id"]
             for row, quantity in lines:
                 execute(
@@ -581,7 +850,80 @@ class DemoHandler(BaseHTTPRequestHandler):
             updated_products = [
                 product_json(row) for row in execute(db, "SELECT * FROM products ORDER BY id")
             ]
-            self.send_json({"order": order_json(result), "products": updated_products}, 201)
+            cart_token = cookie_value(self, "luma_cart")
+            if cart_token:
+                execute(db, "DELETE FROM cart_items WHERE token_hash=?", (token_digest(cart_token),))
+        self.send_json({"order": order_json(result), "products": updated_products}, 201)
+
+    def cart_json(self, db, token=None):
+        token = token if token is not None else cookie_value(self, "luma_cart")
+        if not token:
+            return {"items": [], "total": 0}
+        rows = execute(
+            db,
+            """SELECT c.product_id, c.quantity, p.price FROM cart_items c
+               JOIN products p ON p.id=c.product_id WHERE c.token_hash=? ORDER BY c.product_id""",
+            (token_digest(token),),
+        ).fetchall()
+        total = sum(
+            (Decimal(str(row["price"])) * row["quantity"] for row in rows), Decimal("0.00")
+        )
+        return {
+            "items": [{"id": row["product_id"], "qty": row["quantity"]} for row in rows],
+            "total": float(total.quantize(Decimal("0.01"))),
+        }
+
+    def update_cart(self, payload):
+        if not isinstance(payload, dict):
+            raise ApiError("Expected a cart object.")
+        items = payload.get("items")
+        if not isinstance(items, list) or len(items) > 100:
+            raise ApiError("A cart must contain no more than 100 items.")
+        normalized = {}
+        for item in items:
+            if not isinstance(item, dict):
+                raise ApiError("Each cart item must include a product and quantity.")
+            product_id, quantity = item.get("productId"), item.get("quantity")
+            if (
+                isinstance(product_id, bool) or not isinstance(product_id, int)
+                or isinstance(quantity, bool) or not isinstance(quantity, int)
+            ):
+                raise ApiError("Cart item IDs and quantities must be valid numbers.")
+            if product_id < 1 or quantity < 1 or quantity > 99:
+                raise ApiError("Cart quantities must be between 1 and 99.")
+            normalized[product_id] = normalized.get(product_id, 0) + quantity
+            if normalized[product_id] > 99:
+                raise ApiError("Cart quantities must be between 1 and 99.")
+
+        cart_token = cookie_value(self, "luma_cart")
+        if not cart_token:
+            cart_token = secrets.token_urlsafe(32)
+        cart_hash = token_digest(cart_token)
+        with connect_database() as db:
+            if DATABASE_URL:
+                execute(db, "SELECT pg_advisory_xact_lock(726, 1050)")
+            else:
+                execute(db, "BEGIN IMMEDIATE")
+            for product_id, quantity in normalized.items():
+                lock_clause = " FOR UPDATE" if DATABASE_URL else ""
+                product = execute(
+                    db, f"SELECT stock FROM products WHERE id=?{lock_clause}", (product_id,)
+                ).fetchone()
+                if product is None:
+                    raise ApiError("A product in your cart is no longer available.")
+                if quantity > product["stock"]:
+                    raise ApiError("Your cart quantity exceeds the available stock.")
+            execute(db, "DELETE FROM cart_items WHERE token_hash=?", (cart_hash,))
+            execute_many(
+                db,
+                "INSERT INTO cart_items (token_hash, product_id, quantity) VALUES (?, ?, ?)",
+                [(cart_hash, product_id, quantity) for product_id, quantity in normalized.items()],
+            )
+            result = self.cart_json(db, cart_token)
+        cookie = f"luma_cart={cart_token}; Path=/; Max-Age={CART_TTL}; HttpOnly; SameSite=Lax"
+        if secure_cookie(self):
+            cookie += "; Secure"
+        self.send_json(result, extra_headers=(("Set-Cookie", cookie),))
 
     def create_review(self, product_id, payload):
         review = payload.get("review") if isinstance(payload, dict) else None
